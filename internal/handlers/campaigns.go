@@ -497,11 +497,19 @@ func (a *App) StartCampaign(r *fastglue.Request) error {
 		}
 	}
 
-	// Update status to processing
+	// Update status to processing (or scheduled if a future start time is set).
+	// Only schedule on the initial start from draft; resuming a scheduled/paused
+	// campaign always starts immediately (overrides the schedule).
 	now := time.Now()
 	updates := map[string]any{
-		"status":     models.CampaignStatusProcessing,
 		"started_at": now,
+		"status":     models.CampaignStatusProcessing,
+	}
+
+	isInitialStart := campaign.Status == models.CampaignStatusDraft
+	if isInitialStart && campaign.ScheduledAt != nil && campaign.ScheduledAt.After(now) {
+		updates["status"] = models.CampaignStatusScheduled
+		delete(updates, "started_at")
 	}
 
 	if err := a.DB.Model(campaign).Updates(updates).Error; err != nil {
@@ -509,7 +517,17 @@ func (a *App) StartCampaign(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to start campaign", nil, "")
 	}
 
-	a.Log.Info("Campaign started", "campaign_id", id, "recipients", len(recipients))
+	a.Log.Info("Campaign started", "campaign_id", id, "recipients", len(recipients), "status", updates["status"])
+
+	// If scheduled for the future, don't enqueue yet — the worker scheduler will
+	// pick it up when the scheduled time arrives.
+	if updates["status"] == models.CampaignStatusScheduled {
+		return r.SendEnvelope(map[string]any{
+			"message":   "Campaign scheduled",
+			"status":    models.CampaignStatusScheduled,
+			"scheduled_at": campaign.ScheduledAt,
+		})
+	}
 
 	// Enqueue all recipients as individual jobs for parallel processing
 	jobs := make([]*queue.RecipientJob, len(recipients))
@@ -866,6 +884,132 @@ func (a *App) DeleteCampaignRecipient(r *fastglue.Request) error {
 
 	return r.SendEnvelope(map[string]any{
 		"message": "Recipient deleted successfully",
+	})
+}
+
+// CancelCampaignRecipient cancels a single queued recipient so it won't be sent.
+// Useful for cancelling selected recipients from the queue instead of the whole campaign.
+func (a *App) CancelCampaignRecipient(r *fastglue.Request) error {
+	orgID, userID, err := a.requireAuth(r, models.ResourceCampaigns, models.ActionWrite)
+	if err != nil {
+		return nil
+	}
+
+	campaignUUID, err := parsePathUUID(r, "id", "campaign")
+	if err != nil {
+		return nil
+	}
+
+	recipientUUID, err := parsePathUUID(r, "recipientId", "recipient")
+	if err != nil {
+		return nil
+	}
+
+	campaign, err := findByIDAndOrg[models.BulkMessageCampaign](a.DB, r, campaignUUID, orgID, "Campaign")
+	if err != nil {
+		return nil
+	}
+
+	// Only allow cancelling recipients on non-completed campaigns
+	if campaign.Status == models.CampaignStatusCompleted || campaign.Status == models.CampaignStatusCancelled {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Cannot cancel recipients on a finished campaign", nil, "")
+	}
+
+	var recipient models.BulkMessageRecipient
+	if err := a.DB.Where("id = ? AND campaign_id = ?", recipientUUID, campaignUUID).First(&recipient).Error; err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "Recipient not found", nil, "")
+	}
+
+	if recipient.Status == models.MessageStatusCancelled {
+		return r.SendEnvelope(map[string]any{"message": "Recipient already cancelled", "recipient_id": recipientUUID})
+	}
+
+	if err := a.DB.Model(&recipient).Updates(map[string]any{
+		"status":        models.MessageStatusCancelled,
+		"error_message": "Cancelled by user",
+	}).Error; err != nil {
+		a.Log.Error("Failed to cancel recipient", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to cancel recipient", nil, "")
+	}
+
+	a.logAudit(orgID, userID,
+		"campaign", campaignUUID, models.AuditActionUpdated, nil, nil,
+		map[string]any{
+			"field":     "recipient_cancelled",
+			"old_value": recipient.Status,
+			"new_value": models.MessageStatusCancelled,
+			"recipient": recipient.PhoneNumber,
+		})
+
+	a.Log.Info("Recipient cancelled", "campaign_id", campaignUUID, "recipient_id", recipientUUID, "phone", recipient.PhoneNumber)
+
+	return r.SendEnvelope(map[string]any{
+		"message":       "Recipient cancelled",
+		"recipient_id":  recipientUUID,
+		"status":        models.MessageStatusCancelled,
+	})
+}
+
+// RequeueCampaignRecipient resets a single cancelled/failed recipient back to pending
+// so it will be sent when the campaign is started or resumed.
+func (a *App) RequeueCampaignRecipient(r *fastglue.Request) error {
+	orgID, userID, err := a.requireAuth(r, models.ResourceCampaigns, models.ActionWrite)
+	if err != nil {
+		return nil
+	}
+
+	campaignUUID, err := parsePathUUID(r, "id", "campaign")
+	if err != nil {
+		return nil
+	}
+
+	recipientUUID, err := parsePathUUID(r, "recipientId", "recipient")
+	if err != nil {
+		return nil
+	}
+
+	campaign, err := findByIDAndOrg[models.BulkMessageCampaign](a.DB, r, campaignUUID, orgID, "Campaign")
+	if err != nil {
+		return nil
+	}
+
+	if campaign.Status == models.CampaignStatusCompleted {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Cannot requeue recipients on a completed campaign", nil, "")
+	}
+
+	var recipient models.BulkMessageRecipient
+	if err := a.DB.Where("id = ? AND campaign_id = ?", recipientUUID, campaignUUID).First(&recipient).Error; err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "Recipient not found", nil, "")
+	}
+
+	if recipient.Status == models.MessageStatusPending {
+		return r.SendEnvelope(map[string]any{"message": "Recipient already pending", "recipient_id": recipientUUID})
+	}
+
+	if err := a.DB.Model(&recipient).Updates(map[string]any{
+		"status":        models.MessageStatusPending,
+		"error_message": "",
+		"sent_at":       nil,
+	}).Error; err != nil {
+		a.Log.Error("Failed to requeue recipient", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to requeue recipient", nil, "")
+	}
+
+	a.logAudit(orgID, userID,
+		"campaign", campaignUUID, models.AuditActionUpdated, nil, nil,
+		map[string]any{
+			"field":     "recipient_requeued",
+			"old_value": recipient.Status,
+			"new_value": models.MessageStatusPending,
+			"recipient": recipient.PhoneNumber,
+		})
+
+	a.Log.Info("Recipient requeued", "campaign_id", campaignUUID, "recipient_id", recipientUUID, "phone", recipient.PhoneNumber)
+
+	return r.SendEnvelope(map[string]any{
+		"message":       "Recipient requeued",
+		"recipient_id":  recipientUUID,
+		"status":        models.MessageStatusPending,
 	})
 }
 

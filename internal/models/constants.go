@@ -56,6 +56,7 @@ const (
 	MessageStatusRead      MessageStatus = "read"
 	MessageStatusFailed    MessageStatus = "failed"
 	MessageStatusReceived  MessageStatus = "received"
+	MessageStatusCancelled MessageStatus = "cancelled"
 )
 
 // AIProvider represents supported AI providers

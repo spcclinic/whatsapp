@@ -1846,7 +1846,13 @@
     "queueCampaign": "Queue campaign",
     "queueConfirm": "This will queue the campaign for later sending. Messages will not be sent until you start it. Continue?",
     "campaignQueued": "Campaign queued",
-    "queueFailed": "Failed to queue campaign"
+    "queueFailed": "Failed to queue campaign",
+    "cancelRecipient": "Cancel",
+    "requeueRecipient": "Requeue",
+    "recipientCancelled": "Recipient cancelled",
+    "recipientRequeued": "Recipient requeued",
+    "cancelRecipientFailed": "Failed to cancel recipient",
+    "requeueRecipientFailed": "Failed to requeue recipient"
   },
   "chatbotSettings": {
     "title": "Chatbot settings",

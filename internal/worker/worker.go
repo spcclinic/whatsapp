@@ -23,6 +23,7 @@ type Worker struct {
 	Config    *config.Config
 	DB        *gorm.DB
 	Redis     *redis.Client
+	Queue     *queue.RedisQueue
 	Log       logf.Logger
 	WhatsApp  *whatsapp.Client
 	Consumer  *queue.RedisConsumer
@@ -40,11 +41,13 @@ func New(cfg *config.Config, db *gorm.DB, rdb *redis.Client, log logf.Logger) (*
 	}
 
 	publisher := queue.NewPublisher(rdb, log)
+	queueImpl := queue.NewRedisQueue(rdb, log)
 
 	return &Worker{
 		Config:    cfg,
 		DB:        db,
 		Redis:     rdb,
+		Queue:     queueImpl,
 		Log:       log,
 		WhatsApp:  whatsapp.New(log),
 		Consumer:  consumer,
@@ -56,12 +59,93 @@ func New(cfg *config.Config, db *gorm.DB, rdb *redis.Client, log logf.Logger) (*
 func (w *Worker) Run(ctx context.Context) error {
 	w.Log.Info("Worker starting")
 
+	// Start the scheduled-campaign scheduler in the background
+	go w.runScheduler(ctx)
+
 	err := w.Consumer.Consume(ctx, w)
 	if err != nil && ctx.Err() == nil {
 		return fmt.Errorf("consumer error: %w", err)
 	}
 
 	w.Log.Info("Worker stopped")
+	return nil
+}
+
+// runScheduler periodically enqueues campaigns whose scheduled time has arrived.
+func (w *Worker) runScheduler(ctx context.Context) {
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			w.Log.Info("Scheduler shutting down")
+			return
+		case <-ticker.C:
+			if err := w.processScheduledCampaigns(ctx); err != nil {
+				w.Log.Error("Scheduler tick failed", "error", err)
+			}
+		}
+	}
+}
+
+// processScheduledCampaigns finds campaigns with status=scheduled whose
+// ScheduledAt has arrived and enqueues their pending recipients.
+func (w *Worker) processScheduledCampaigns(ctx context.Context) error {
+	var campaigns []models.BulkMessageCampaign
+	now := time.Now()
+	if err := w.DB.Where("status = ? AND scheduled_at IS NOT NULL AND scheduled_at <= ?",
+		models.CampaignStatusScheduled, now).Find(&campaigns).Error; err != nil {
+		return fmt.Errorf("failed to load scheduled campaigns: %w", err)
+	}
+
+	for _, campaign := range campaigns {
+		w.Log.Info("Processing scheduled campaign", "campaign_id", campaign.ID, "scheduled_at", campaign.ScheduledAt)
+
+		var recipients []models.BulkMessageRecipient
+		if err := w.DB.Where("campaign_id = ? AND status = ?", campaign.ID, models.MessageStatusPending).Find(&recipients).Error; err != nil {
+			w.Log.Error("Failed to load recipients for scheduled campaign", "error", err, "campaign_id", campaign.ID)
+			continue
+		}
+
+		if len(recipients) == 0 {
+			w.Log.Info("Scheduled campaign has no pending recipients, marking completed", "campaign_id", campaign.ID)
+			w.DB.Model(&campaign).Updates(map[string]any{
+				"status":       models.CampaignStatusCompleted,
+				"completed_at": now,
+			})
+			continue
+		}
+
+		jobs := make([]*queue.RecipientJob, len(recipients))
+		for i, recipient := range recipients {
+			jobs[i] = &queue.RecipientJob{
+				CampaignID:     campaign.ID,
+				RecipientID:    recipient.ID,
+				OrganizationID: campaign.OrganizationID,
+				PhoneNumber:    recipient.PhoneNumber,
+				RecipientName:  recipient.RecipientName,
+				TemplateParams: recipient.TemplateParams,
+				HeaderParams:   recipient.HeaderParams,
+			}
+		}
+
+		if err := w.Queue.EnqueueRecipients(ctx, jobs); err != nil {
+			w.Log.Error("Failed to enqueue scheduled recipients", "error", err, "campaign_id", campaign.ID)
+			continue
+		}
+
+		if err := w.DB.Model(&campaign).Updates(map[string]any{
+			"status":     models.CampaignStatusProcessing,
+			"started_at": now,
+		}).Error; err != nil {
+			w.Log.Error("Failed to mark scheduled campaign processing", "error", err, "campaign_id", campaign.ID)
+			continue
+		}
+
+		w.Log.Info("Scheduled campaign enqueued", "campaign_id", campaign.ID, "count", len(jobs))
+	}
+
 	return nil
 }
 
@@ -89,6 +173,17 @@ func (w *Worker) HandleRecipientJob(ctx context.Context, job *queue.RecipientJob
 		return nil // Don't retry, mark as failed
 	}
 	w.decryptAccountSecrets(&account)
+
+	// Skip recipients that were individually cancelled (e.g. cancelled from the queue)
+	var existingRecipient models.BulkMessageRecipient
+	if err := w.DB.Where("id = ? AND campaign_id = ?", job.RecipientID, job.CampaignID).First(&existingRecipient).Error; err != nil {
+		w.Log.Error("Failed to load recipient", "error", err, "recipient_id", job.RecipientID)
+		return fmt.Errorf("failed to load recipient: %w", err)
+	}
+	if existingRecipient.Status == models.MessageStatusCancelled {
+		w.Log.Info("Recipient cancelled, skipping", "campaign_id", job.CampaignID, "recipient_id", job.RecipientID)
+		return nil // Not an error, just skip
+	}
 
 	// Get or create contact for this recipient
 	contact, _, err := contactutil.GetOrCreateContact(w.DB, job.OrganizationID, job.PhoneNumber, job.RecipientName)

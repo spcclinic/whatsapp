@@ -149,6 +149,7 @@ const canRetryFailed = computed(() => {
 const recipients = ref<Recipient[]>([])
 const isLoadingRecipients = ref(false)
 const deletingRecipientId = ref<string | null>(null)
+const recipientActionId = ref<string | null>(null)
 const showAddRecipientsDialog = ref(false)
 const isAddingRecipients = ref(false)
 const auditRefreshKey = ref(0)
@@ -536,6 +537,42 @@ async function deleteRecipient(recipientId: string) {
     toast.error(getErrorMessage(err, t('common.failedDelete', { resource: 'recipient' }, 'Failed to delete recipient')))
   } finally {
     deletingRecipientId.value = null
+  }
+}
+
+async function cancelRecipient(recipientId: string) {
+  if (!campaign.value) return
+  recipientActionId.value = recipientId
+  try {
+    await campaignsService.cancelRecipient(campaign.value.id, recipientId)
+    const idx = recipients.value.findIndex(r => r.id === recipientId)
+    if (idx !== -1) {
+      recipients.value[idx] = { ...recipients.value[idx], status: 'cancelled' }
+    }
+    toast.success(t('campaigns.recipientCancelled', 'Recipient cancelled'))
+    await loadCampaign()
+  } catch (err: unknown) {
+    toast.error(getErrorMessage(err, t('campaigns.cancelRecipientFailed', 'Failed to cancel recipient')))
+  } finally {
+    recipientActionId.value = null
+  }
+}
+
+async function requeueRecipient(recipientId: string) {
+  if (!campaign.value) return
+  recipientActionId.value = recipientId
+  try {
+    await campaignsService.requeueRecipient(campaign.value.id, recipientId)
+    const idx = recipients.value.findIndex(r => r.id === recipientId)
+    if (idx !== -1) {
+      recipients.value[idx] = { ...recipients.value[idx], status: 'pending' }
+    }
+    toast.success(t('campaigns.recipientRequeued', 'Recipient requeued'))
+    await loadCampaign()
+  } catch (err: unknown) {
+    toast.error(getErrorMessage(err, t('campaigns.requeueRecipientFailed', 'Failed to requeue recipient')))
+  } finally {
+    recipientActionId.value = null
   }
 }
 
@@ -1102,7 +1139,7 @@ onUnmounted(() => {
                   <th>{{ $t('campaigns.recipientName', 'Name') }}</th>
                   <th>{{ $t('campaigns.status', 'Status') }}</th>
                   <th>{{ $t('campaigns.sentAt', 'Sent At') }}</th>
-                  <th v-if="isDraft" :aria-label="$t('common.actions')"></th>
+                  <th :aria-label="$t('common.actions')"></th>
                 </tr>
               </thead>
               <tbody>
@@ -1122,17 +1159,40 @@ onUnmounted(() => {
                     </div>
                   </td>
                   <td class="text-light">{{ recipient.sent_at ? formatDateTime(recipient.sent_at) : '-' }}</td>
-                  <td v-if="isDraft">
-                    <button
-                      type="button"
-                      class="ghost small icon"
-                      :title="$t('common.delete')"
-                      :aria-label="$t('common.delete')"
-                      :disabled="deletingRecipientId === recipient.id"
-                      @click="deleteRecipient(recipient.id)"
-                    >
-                      <Trash2 :size="14" />
-                    </button>
+                  <td>
+                    <div class="hstack gap-1">
+                      <button v-if="isDraft"
+                        type="button"
+                        class="ghost small icon"
+                        :title="$t('common.delete')"
+                        :aria-label="$t('common.delete')"
+                        :disabled="deletingRecipientId === recipient.id"
+                        @click="deleteRecipient(recipient.id)"
+                      >
+                        <Trash2 :size="14" />
+                      </button>
+                      <button v-else-if="recipient.status === 'cancelled'"
+                        type="button"
+                        class="ghost small icon outline"
+                        :title="$t('campaigns.requeueRecipient', 'Requeue')"
+                        :aria-label="$t('campaigns.requeueRecipient', 'Requeue')"
+                        :disabled="recipientActionId === recipient.id"
+                        @click="requeueRecipient(recipient.id)"
+                      >
+                        <RefreshCw :size="14" />
+                      </button>
+                      <button v-else-if="recipient.status === 'pending'"
+                        type="button"
+                        class="ghost small icon outline"
+                        data-variant="danger"
+                        :title="$t('campaigns.cancelRecipient', 'Cancel')"
+                        :aria-label="$t('campaigns.cancelRecipient', 'Cancel')"
+                        :disabled="recipientActionId === recipient.id"
+                        @click="cancelRecipient(recipient.id)"
+                      >
+                        <XCircle :size="14" />
+                      </button>
+                    </div>
                   </td>
                 </tr>
               </tbody>
