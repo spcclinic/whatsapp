@@ -69,9 +69,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # Copy binary from builder
 COPY --from=builder /app/whatomate .
 
-# Copy config example (will be overridden by env vars in production)
-COPY --from=builder /app/config.example.toml ./config.toml
+# NOTE: config.toml is intentionally NOT baked into the image. Dokploy mounts
+# its own config.toml (via the Files feature) or you can pass configuration
+# through WHATOMATE_* environment variables (koanf reads them directly). The
+# entrypoint below uses a mounted config.toml file when present, otherwise it
+# falls back to env vars, so there is no file-vs-directory mount conflict.
 
+# Copy entrypoint
+COPY docker/entrypoint.sh /entrypoint.sh
+RUN chmod +x /entrypoint.sh
 
 # Install Piper TTS binary + shared libraries
 COPY --from=piper-dl /tmp/piper/piper /usr/local/bin/piper
@@ -88,10 +94,5 @@ RUN mkdir -p /app/uploads /app/audio
 # Expose port
 EXPOSE 8080
 
-# Match the GoReleaser image's launch convention so the same orchestrator
-# args work against both tags: the binary is the ENTRYPOINT and CMD holds
-# only the default subcommand/flags. A Nomad job that sets
-# `args = ["server", "-migrate", ...]` (no `command`) then appends to the
-# entrypoint instead of replacing the binary with "server".
-ENTRYPOINT ["./whatomate"]
-CMD ["server", "-config", "config.toml", "-migrate"]
+ENTRYPOINT ["/entrypoint.sh"]
+CMD ["server", "-migrate"]
