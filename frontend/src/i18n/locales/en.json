@@ -1841,7 +1841,12 @@
     "deliverySummary": "{read} read, {delivered} delivered, {sent} sent, {failed} failed of {total}",
     "viewReport": "View report",
     "deleteWhileSending": "Pause the campaign before deleting it",
-    "deletePauseFirst": "Delete (pause first)"
+    "deletePauseFirst": "Delete (pause first)",
+    "queue": "Queue",
+    "queueCampaign": "Queue campaign",
+    "queueConfirm": "This will queue the campaign for later sending. Messages will not be sent until you start it. Continue?",
+    "campaignQueued": "Campaign queued",
+    "queueFailed": "Failed to queue campaign"
   },
   "chatbotSettings": {
     "title": "Chatbot settings",

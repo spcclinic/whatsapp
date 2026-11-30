@@ -74,8 +74,8 @@ func (w *Worker) HandleRecipientJob(ctx context.Context, job *queue.RecipientJob
 		return fmt.Errorf("failed to load campaign: %w", err)
 	}
 
-	// Skip if campaign is paused or cancelled
-	if campaign.Status == models.CampaignStatusPaused || campaign.Status == models.CampaignStatusCancelled {
+	// Skip if campaign is paused, cancelled, or queued (not yet started)
+	if campaign.Status == models.CampaignStatusPaused || campaign.Status == models.CampaignStatusCancelled || campaign.Status == models.CampaignStatusQueued {
 		w.Log.Info("Campaign not active, skipping recipient", "campaign_id", job.CampaignID, "status", campaign.Status, "recipient_id", job.RecipientID)
 		return nil // Not an error, just skip
 	}

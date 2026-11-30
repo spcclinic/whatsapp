@@ -401,6 +401,61 @@ func (a *App) DeleteCampaign(r *fastglue.Request) error {
 	})
 }
 
+// QueueCampaign queues a campaign for later sending. Recipients are not
+// dispatched until the campaign is started/resumed.
+func (a *App) QueueCampaign(r *fastglue.Request) error {
+	orgID, userID, err := a.requireAuth(r, models.ResourceCampaigns, models.ActionExecute)
+	if err != nil {
+		return nil
+	}
+
+	id, err := parsePathUUID(r, "id", "campaign")
+	if err != nil {
+		return nil
+	}
+
+	campaign, err := findByIDAndOrg[models.BulkMessageCampaign](a.DB, r, id, orgID, "Campaign")
+	if err != nil {
+		return nil
+	}
+
+	// Only draft campaigns can be queued
+	if campaign.Status != models.CampaignStatusDraft {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Only draft campaigns can be queued", nil, "")
+	}
+
+	// Must have recipients to queue
+	var recipientCount int64
+	if err := a.DB.Model(&models.BulkMessageRecipient{}).Where("campaign_id = ?", id).Count(&recipientCount).Error; err != nil {
+		a.Log.Error("Failed to count recipients", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to count recipients", nil, "")
+	}
+	if recipientCount == 0 {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Campaign has no recipients to queue", nil, "")
+	}
+
+	oldStatus := campaign.Status
+	if err := a.DB.Model(campaign).Updates(map[string]any{
+		"status":       models.CampaignStatusQueued,
+		"updated_by_id": userID,
+	}).Error; err != nil {
+		a.Log.Error("Failed to queue campaign", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to queue campaign", nil, "")
+	}
+
+	a.logAudit(orgID, userID,
+		"campaign", campaign.ID, models.AuditActionUpdated, nil, nil,
+		map[string]any{"field": "status", "old_value": oldStatus, "new_value": models.CampaignStatusQueued})
+
+	a.Log.Info("Campaign queued", "campaign_id", id, "recipients", recipientCount)
+
+	return r.SendEnvelope(map[string]any{
+		"message":  "Campaign queued",
+		"status":   models.CampaignStatusQueued,
+		"recipients": recipientCount,
+	})
+}
+
 // StartCampaign implements starting a campaign
 func (a *App) StartCampaign(r *fastglue.Request) error {
 	orgID, _, err := a.requireAuth(r, models.ResourceCampaigns, models.ActionExecute)
@@ -419,7 +474,7 @@ func (a *App) StartCampaign(r *fastglue.Request) error {
 	}
 
 	// Check if campaign can be started
-	if campaign.Status != models.CampaignStatusDraft && campaign.Status != models.CampaignStatusScheduled && campaign.Status != models.CampaignStatusPaused {
+	if campaign.Status != models.CampaignStatusDraft && campaign.Status != models.CampaignStatusScheduled && campaign.Status != models.CampaignStatusPaused && campaign.Status != models.CampaignStatusQueued {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Campaign cannot be started in current state", nil, "")
 	}
 

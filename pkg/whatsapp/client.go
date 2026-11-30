@@ -755,6 +755,28 @@ func (c *Client) GetSharedWABA(ctx context.Context, accessToken string) (*Shared
 	return &resp, nil
 }
 
+// EnsureBusinessID resolves the BusinessID from the access token when it is
+// empty. This is needed for accounts created via embedded signup where the
+// WABA ID may not have been stored, or for accounts whose BusinessID was
+// cleared. Uses /me/accounts to discover the shared WABA.
+func (c *Client) EnsureBusinessID(ctx context.Context, account *Account) error {
+	if account.BusinessID != "" {
+		return nil
+	}
+
+	shared, err := c.GetSharedWABA(ctx, account.AccessToken)
+	if err != nil {
+		return fmt.Errorf("failed to discover business account ID: %w", err)
+	}
+	if len(shared.Data) == 0 {
+		return fmt.Errorf("no WhatsApp Business Account found for this access token")
+	}
+
+	account.BusinessID = shared.Data[0].ID
+	c.Log.Info("Discovered business account ID", "business_id", account.BusinessID)
+	return nil
+}
+
 // WABAPhoneNumbersResponse represents the response containing phone numbers for a WABA
 type WABAPhoneNumbersResponse struct {
 	Data []struct {

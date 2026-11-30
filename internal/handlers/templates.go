@@ -434,6 +434,12 @@ func (a *App) SubmitTemplate(r *fastglue.Request) error {
 
 // submitTemplateToMeta submits a template to Meta's API (creates new or updates existing)
 func (a *App) submitTemplateToMeta(account *models.WhatsAppAccount, template *models.Template) (string, error) {
+	// Ensure BusinessID is set (fixes embedded signup accounts where it may be missing)
+	ctx := context.Background()
+	if err := a.ensureBusinessID(ctx, account); err != nil {
+		return "", fmt.Errorf("failed to resolve business account ID: %w", err)
+	}
+
 	waAccount := a.toWhatsAppAccount(account)
 
 	submission := &whatsapp.TemplateSubmission{
@@ -451,7 +457,6 @@ func (a *App) submitTemplateToMeta(account *models.WhatsAppAccount, template *mo
 		CodeExpirationMinutes:     template.CodeExpirationMinutes,
 	}
 
-	ctx := context.Background()
 	return a.WhatsApp.SubmitTemplate(ctx, waAccount, submission)
 }
 
@@ -479,6 +484,13 @@ func (a *App) SyncTemplates(r *fastglue.Request) error {
 	account, err := a.resolveWhatsAppAccount(orgID, accountName)
 	if err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "WhatsApp account not found", nil, "")
+	}
+
+	// Ensure BusinessID is set (fixes embedded signup accounts where it may be missing)
+	ctx := context.Background()
+	if err := a.ensureBusinessID(ctx, account); err != nil {
+		a.Log.Error("Failed to resolve business account ID", "error", err, "account", accountName)
+		return r.SendErrorEnvelope(fasthttp.StatusBadGateway, "Failed to resolve business account ID: "+err.Error(), nil, "")
 	}
 
 	// Fetch templates from Meta API
@@ -579,9 +591,15 @@ func (a *App) fetchTemplatesFromMeta(account *models.WhatsAppAccount) ([]whatsap
 }
 
 func (a *App) deleteTemplateFromMeta(account *models.WhatsAppAccount, templateName string) {
+	// Ensure BusinessID is set (fixes embedded signup accounts where it may be missing)
+	ctx := context.Background()
+	if err := a.ensureBusinessID(ctx, account); err != nil {
+		a.Log.Error("Failed to resolve business account ID for template deletion", "error", err, "account", account.Name, "template", templateName)
+		return
+	}
+
 	waAccount := a.toWhatsAppAccount(account)
 
-	ctx := context.Background()
 	if err := a.WhatsApp.DeleteTemplate(ctx, waAccount, templateName); err != nil {
 		a.Log.Error("Failed to delete template from Meta", "error", err, "template", templateName)
 	}

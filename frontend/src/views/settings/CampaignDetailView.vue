@@ -22,6 +22,7 @@ import {
   Save,
   Play,
   Pause,
+  Clock,
   Users,
   XCircle,
   RefreshCw,
@@ -117,16 +118,22 @@ const breadcrumbs = computed(() => [
 const startDialogOpen = ref(false)
 const pauseDialogOpen = ref(false)
 const cancelDialogOpen = ref(false)
+const queueDialogOpen = ref(false)
 const isStarting = ref(false)
 const isPausing = ref(false)
+const isQueueing = ref(false)
 
 const canStart = computed(() => {
   const s = campaign.value?.status
-  return (s === 'draft' || s === 'scheduled' || s === 'paused') && (campaign.value?.total_recipients || 0) > 0
+  return (s === 'draft' || s === 'scheduled' || s === 'paused' || s === 'queued') && (campaign.value?.total_recipients || 0) > 0
 })
 const canPause = computed(() => {
   const s = campaign.value?.status
   return s === 'running' || s === 'processing'
+})
+const canQueue = computed(() => {
+  const s = campaign.value?.status
+  return s === 'draft' && (campaign.value?.total_recipients || 0) > 0
 })
 const canCancel = computed(() => {
   const s = campaign.value?.status
@@ -443,6 +450,21 @@ async function confirmPauseCampaign() {
     toast.error(getErrorMessage(err, t('campaigns.pauseFailed', 'Failed to pause campaign')))
   } finally {
     isPausing.value = false
+  }
+}
+
+async function confirmQueueCampaign() {
+  if (!campaign.value) return
+  isQueueing.value = true
+  try {
+    await campaignsService.queue(campaign.value.id)
+    toast.success(t('campaigns.campaignQueued', 'Campaign queued'))
+    queueDialogOpen.value = false
+    await loadCampaign()
+  } catch (err: unknown) {
+    toast.error(getErrorMessage(err, t('campaigns.queueFailed', 'Failed to queue campaign')))
+  } finally {
+    isQueueing.value = false
   }
 }
 
@@ -915,6 +937,12 @@ onUnmounted(() => {
           {{ $t('campaigns.pause', 'Pause') }}
         </button>
 
+        <!-- Queue -->
+        <button v-if="!isNew && campaign && canQueue" type="button" class="outline small" @click="queueDialogOpen = true">
+          <Clock :size="16" />
+          {{ $t('campaigns.queue', 'Queue') }}
+        </button>
+
         <!-- Cancel -->
         <button v-if="!isNew && campaign && canCancel" type="button" class="outline small" @click="cancelDialogOpen = true">
           <XCircle :size="16" />
@@ -1170,6 +1198,16 @@ onUnmounted(() => {
     :confirm-label="$t('campaigns.cancel', 'Cancel Campaign')"
     variant="destructive"
     @confirm="confirmCancelCampaign"
+  />
+
+  <!-- Queue Confirmation -->
+  <ConfirmDialog
+    v-model:open="queueDialogOpen"
+    :title="$t('campaigns.queueCampaign', 'Queue Campaign')"
+    :description="$t('campaigns.queueConfirm', 'This will queue the campaign for later sending. Messages will not be sent until you start it. Continue?')"
+    :confirm-label="$t('campaigns.queue', 'Queue')"
+    :is-submitting="isQueueing"
+    @confirm="confirmQueueCampaign"
   />
 
   <!-- Add Recipients Dialog -->

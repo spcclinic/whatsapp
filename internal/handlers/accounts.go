@@ -967,3 +967,27 @@ func (a *App) encryptAccountSecrets(account *models.WhatsAppAccount) error {
 	return crypto.EncryptFields(a.Config.App.EncryptionKey,
 		&account.AccessToken, &account.AppSecret, &account.Pin)
 }
+
+// ensureBusinessID resolves the WhatsApp Business Account ID from the access
+// token when the stored BusinessID is empty. This fixes embedded signup flows
+// where the WABA ID may not have been persisted, preventing "business account
+// id not found" errors when calling Meta API endpoints that require it.
+func (a *App) ensureBusinessID(ctx context.Context, account *models.WhatsAppAccount) error {
+	if account.BusinessID != "" {
+		return nil
+	}
+
+	waAccount := a.toWhatsAppAccount(account)
+	if err := a.WhatsApp.EnsureBusinessID(ctx, waAccount); err != nil {
+		return err
+	}
+
+	// Persist the discovered BusinessID so future calls don't need to rediscover
+	account.BusinessID = waAccount.BusinessID
+	if err := a.DB.Model(account).Update("business_id", account.BusinessID).Error; err != nil {
+		a.Log.Warn("Failed to persist discovered business ID", "error", err, "account", account.Name, "phone_id", account.PhoneID)
+	}
+
+	a.Log.Info("Business ID discovered and persisted", "account", account.Name, "business_id", account.BusinessID)
+	return nil
+}
