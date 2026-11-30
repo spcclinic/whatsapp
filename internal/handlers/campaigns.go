@@ -1,6 +1,8 @@
 package handlers
 
 import (
+	"bytes"
+	"encoding/csv"
 	"fmt"
 	"io"
 	"os"
@@ -626,7 +628,9 @@ func (a *App) CancelCampaign(r *fastglue.Request) error {
 	})
 }
 
-// RetryFailed retries sending to all failed recipients
+// RetryFailed resets failed and cancelled recipients back to pending and
+// resumes the campaign. Used to retry failed messages or requeue individually
+// cancelled recipients after the campaign has finished or been paused.
 func (a *App) RetryFailed(r *fastglue.Request) error {
 	orgID, _, err := a.requireAuth(r, models.ResourceCampaigns, models.ActionExecute)
 	if err != nil {
@@ -643,31 +647,33 @@ func (a *App) RetryFailed(r *fastglue.Request) error {
 		return nil
 	}
 
-	// Only allow retry on completed or paused campaigns
+	// Only allow retry on completed, paused, or failed campaigns
 	if campaign.Status != models.CampaignStatusCompleted && campaign.Status != models.CampaignStatusPaused && campaign.Status != models.CampaignStatusFailed {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Can only retry failed messages on completed, paused, or failed campaigns", nil, "")
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Can only retry messages on completed, paused, or failed campaigns", nil, "")
 	}
 
-	// Get failed recipients
-	var failedRecipients []models.BulkMessageRecipient
-	if err := a.DB.Where("campaign_id = ? AND status = ?", id, models.MessageStatusFailed).Find(&failedRecipients).Error; err != nil {
-		a.Log.Error("Failed to load failed recipients", "error", err)
-		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to load failed recipients", nil, "")
+	// Get failed and cancelled recipients to reset
+	staleStatuses := []string{string(models.MessageStatusFailed), string(models.MessageStatusCancelled)}
+	var staleRecipients []models.BulkMessageRecipient
+	if err := a.DB.Where("campaign_id = ? AND status IN ?", id, staleStatuses).Find(&staleRecipients).Error; err != nil {
+		a.Log.Error("Failed to load stale recipients", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to load stale recipients", nil, "")
 	}
 
-	if len(failedRecipients) == 0 {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "No failed messages to retry", nil, "")
+	if len(staleRecipients) == 0 {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "No failed or cancelled messages to retry", nil, "")
 	}
 
-	// Reset failed recipients to pending
+	// Reset stale recipients to pending
 	if err := a.DB.Model(&models.BulkMessageRecipient{}).
-		Where("campaign_id = ? AND status = ?", id, models.MessageStatusFailed).
+		Where("campaign_id = ? AND status IN ?", id, staleStatuses).
 		Updates(map[string]any{
 			"status":        models.MessageStatusPending,
 			"error_message": "",
+			"sent_at":       nil,
 		}).Error; err != nil {
-		a.Log.Error("Failed to reset failed recipients", "error", err)
-		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to reset failed recipients", nil, "")
+		a.Log.Error("Failed to reset stale recipients", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to reset recipients", nil, "")
 	}
 
 	// Reset failed messages in messages table to pending
@@ -689,11 +695,21 @@ func (a *App) RetryFailed(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update campaign", nil, "")
 	}
 
-	a.Log.Info("Retrying failed messages", "campaign_id", id, "failed_count", len(failedRecipients))
+	failedCount := 0
+	cancelledCount := 0
+	for _, rec := range staleRecipients {
+		if rec.Status == models.MessageStatusCancelled {
+			cancelledCount++
+		} else {
+			failedCount++
+		}
+	}
 
-	// Enqueue failed recipients as individual jobs for parallel processing
-	jobs := make([]*queue.RecipientJob, len(failedRecipients))
-	for i, recipient := range failedRecipients {
+	a.Log.Info("Resetting stale recipients and resuming campaign", "campaign_id", id, "failed_count", failedCount, "cancelled_count", cancelledCount)
+
+	// Enqueue stale recipients as individual jobs for parallel processing
+	jobs := make([]*queue.RecipientJob, len(staleRecipients))
+	for i, recipient := range staleRecipients {
 		jobs[i] = &queue.RecipientJob{
 			CampaignID:     id,
 			RecipientID:    recipient.ID,
@@ -710,12 +726,14 @@ func (a *App) RetryFailed(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to queue recipients", nil, "")
 	}
 
-	a.Log.Info("Failed recipients enqueued for retry", "campaign_id", id, "count", len(jobs))
+	a.Log.Info("Stale recipients enqueued for retry", "campaign_id", id, "count", len(jobs))
 
 	return r.SendEnvelope(map[string]any{
-		"message":     "Retrying failed messages",
-		"retry_count": len(failedRecipients),
-		"status":      models.CampaignStatusProcessing,
+		"message":        "Retrying failed and cancelled messages",
+		"retry_count":    len(staleRecipients),
+		"failed_count":   failedCount,
+		"cancelled_count": cancelledCount,
+		"status":         models.CampaignStatusProcessing,
 	})
 }
 
@@ -1011,6 +1029,82 @@ func (a *App) RequeueCampaignRecipient(r *fastglue.Request) error {
 		"recipient_id":  recipientUUID,
 		"status":        models.MessageStatusPending,
 	})
+}
+
+// ExportCampaignReport exports the campaign's recipient report as CSV.
+// Columns: Phone Number, Name, Status, Error Message, Sent At, Created At
+func (a *App) ExportCampaignReport(r *fastglue.Request) error {
+	orgID, _, err := a.requireAuth(r, models.ResourceCampaigns, models.ActionRead)
+	if err != nil {
+		return nil
+	}
+
+	campaignUUID, err := parsePathUUID(r, "id", "campaign")
+	if err != nil {
+		return nil
+	}
+
+	// Verify campaign belongs to org
+	if _, err := findByIDAndOrg[models.BulkMessageCampaign](a.DB, r, campaignUUID, orgID, "Campaign"); err != nil {
+		return nil
+	}
+
+	// Load recipients ordered by creation
+	var recipients []models.BulkMessageRecipient
+	if err := a.DB.Where("campaign_id = ?", campaignUUID).
+		Order("created_at ASC").Find(&recipients).Error; err != nil {
+		a.Log.Error("Failed to load campaign recipients for export", "error", err, "campaign_id", campaignUUID)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to load recipients", nil, "")
+	}
+
+	// Build CSV
+	var buf bytes.Buffer
+	writer := csv.NewWriter(&buf)
+
+	headers := []string{
+		"Phone Number",
+		"Name",
+		"Status",
+		"Error Message",
+		"Sent At",
+		"Created At",
+	}
+	if err := writer.Write(headers); err != nil {
+		a.Log.Error("Failed to write CSV header", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to build report", nil, "")
+	}
+
+	for _, rec := range recipients {
+		sentAt := ""
+		if rec.SentAt != nil && !rec.SentAt.IsZero() {
+			sentAt = rec.SentAt.Format(time.RFC3339)
+		}
+		record := []string{
+			rec.PhoneNumber,
+			rec.RecipientName,
+			string(rec.Status),
+			rec.ErrorMessage,
+			sentAt,
+			rec.CreatedAt.Format(time.RFC3339),
+		}
+		if err := writer.Write(record); err != nil {
+			a.Log.Error("Failed to write CSV row", "error", err)
+			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to build report", nil, "")
+		}
+	}
+	writer.Flush()
+	if err := writer.Error(); err != nil {
+		a.Log.Error("Failed to flush CSV", "error", err)
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to build report", nil, "")
+	}
+
+	filename := "campaign_" + campaignUUID.String() + "_report.csv"
+	r.RequestCtx.Response.Header.Set("Content-Type", "text/csv; charset=utf-8")
+	r.RequestCtx.Response.Header.Set("Content-Disposition", "attachment; filename="+filename)
+	r.RequestCtx.SetBodyString(buf.String())
+
+	a.Log.Info("Campaign report exported", "campaign_id", campaignUUID, "recipients", len(recipients))
+	return nil
 }
 
 // UploadCampaignMedia uploads media for a campaign's template header

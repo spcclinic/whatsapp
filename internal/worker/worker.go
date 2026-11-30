@@ -210,6 +210,12 @@ func (w *Worker) HandleRecipientJob(ctx context.Context, job *queue.RecipientJob
 		HeaderParams:   job.HeaderParams,
 	}
 
+	// Enforce rate limit: at most 1 message per second per WhatsApp account.
+	// Uses Redis so multiple workers stay coordinated.
+	if err := w.enforceRateLimit(ctx, account.Name); err != nil {
+		return err
+	}
+
 	// Send template message
 	waMessageID, err := w.sendTemplateMessage(ctx, &account, campaign.Template, recipient, campaign.HeaderMediaID, campaign.HeaderMediaFilename)
 
@@ -260,6 +266,34 @@ func (w *Worker) HandleRecipientJob(ctx context.Context, job *queue.RecipientJob
 	// Check if campaign is complete (all recipients processed)
 	w.checkCampaignCompletion(ctx, job.CampaignID, job.OrganizationID)
 
+	return nil
+}
+
+// enforceRateLimit ensures at most 1 message per second per WhatsApp account.
+// Uses Redis so multiple workers stay coordinated. The timestamp is recorded
+// before the send attempt so failures also consume a slot (spacing retries).
+func (w *Worker) enforceRateLimit(ctx context.Context, accountName string) error {
+	key := "ratelimit:whatsapp:" + accountName
+	const minInterval = time.Second
+
+	lastSent, err := w.Redis.Get(ctx, key).Int64()
+	if err == nil && lastSent > 0 {
+		elapsed := time.Since(time.Unix(0, lastSent))
+		if elapsed < minInterval {
+			sleepFor := minInterval - elapsed
+			w.Log.Debug("Rate limiting: sleeping before send", "account", accountName, "for", sleepFor)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(sleepFor):
+			}
+		}
+	}
+
+	// Record this attempt's timestamp so the next message is spaced from it.
+	if err := w.Redis.Set(ctx, key, time.Now().UnixNano(), 0).Err(); err != nil {
+		w.Log.Warn("Failed to record rate limit timestamp", "error", err)
+	}
 	return nil
 }
 
