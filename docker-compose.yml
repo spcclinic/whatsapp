@@ -1,6 +1,6 @@
 services:
   whatomate:
-    image: shridh0r/whatomate:latest
+    image: whatomate-test:latest
     restart: unless-stopped
     depends_on:
       db:
